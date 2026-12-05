@@ -9,10 +9,12 @@ is the product, and it is fully testable.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import guardrails
 import intents
+from llm import LLMError, client_from_env
 from tools import PlanTools
 
 FOLLOW_UP_MARKERS = ["what about", "how about", "and for", "family",
@@ -35,11 +37,22 @@ class Session:
     last_city: str | None = None
     pending: dict = field(default_factory=dict)  # slot-filling state
     turns: list = field(default_factory=list)    # (user, intent) history
+    answer_path: str = "rules"  # "rules" | "llm-assisted" (last reply)
+    verified: bool = False          # identity check passed (claims gate)
+    verify_attempts: int = 0        # failed verification attempts
+    verify_locked: bool = False     # locked after 3 failed attempts
+    last_appointment: str | None = None  # confirmation code, for
+    #                                      reschedule / cancel follow-ups
+    callback: dict | None = None    # {"phone": ..., "time": ...}
 
 
 class Chatbot:
-    def __init__(self, tools: PlanTools | None = None):
+    def __init__(self, tools: PlanTools | None = None, llm_client=None):
         self.tools = tools or PlanTools()
+        # No key in the environment -> NullLLMClient -> LLM path off,
+        # behavior identical to the rules-only bot.
+        self.llm = llm_client if llm_client is not None \
+            else client_from_env()
         self.sessions: dict[str, Session] = {}
 
     def session(self, session_id: str) -> Session:
@@ -50,6 +63,7 @@ class Chatbot:
     # ------------------------------------------------------------------
     def reply(self, session_id: str, text: str) -> dict:
         s = self.session(session_id)
+        s.answer_path = "rules"
         guard = guardrails.check(text)
         if guard is not None:
             s.turns.append((text, "guardrail"))
@@ -64,6 +78,11 @@ class Chatbot:
             intent = "benefits"  # "and for my family?" stays on topic
         if intent == "unknown" and s.last_specialty and ent.get("city"):
             intent = "find_provider"  # "any in Riverside?" reuses specialty
+        if intent == "unknown":
+            proposed = self._llm_intent(text)
+            if proposed is not None:
+                intent = proposed
+                s.answer_path = "llm-assisted"
         s.turns.append((text, intent))
         handler = getattr(self, f"_do_{intent}", self._do_unknown)
         return handler(s, text, ent)
@@ -71,14 +90,71 @@ class Chatbot:
     def _out(self, s: Session, intent: str, message: str,
              **extra) -> dict:
         s.last_intent = intent
-        return {"session": s.id, "intent": intent, "reply": message, **extra}
+        return {"session": s.id, "intent": intent, "reply": message,
+                "path": s.answer_path, **extra}
+
+    # -- optional LLM layer (off unless configured; see llm.py) ----------
+    def _llm_intent(self, text: str) -> str | None:
+        """Ask the LLM to classify ONLY when the rules abstained. The
+        answer is accepted only if it is exactly one of the known
+        intents; anything else is discarded and routing falls back to
+        the deterministic unknown handler. Guardrails already ran."""
+        if not getattr(self.llm, "enabled", False):
+            return None
+        known = ", ".join(sorted(intents.INTENTS))
+        try:
+            raw = self.llm.complete(
+                "You classify a health-plan member's message into one "
+                f"intent from this list: {known}. Reply with exactly "
+                "one intent name and nothing else. If none fits, reply "
+                "'unknown'.",
+                text)
+        except LLMError:
+            return None
+        proposed = (raw or "").strip().lower().splitlines()[0].strip() \
+            if raw and raw.strip() else ""
+        if proposed in intents.INTENTS and proposed != "unknown":
+            return proposed
+        return None
+
+    def _maybe_rephrase(self, s: Session, section: dict,
+                        deterministic: str) -> str:
+        """Let the LLM rephrase a grounded benefits answer. Facts and
+        the citation are computed first; the candidate is accepted
+        only if every dollar figure from the source section survives
+        verbatim and the citation marker is intact — otherwise the
+        deterministic text is used unchanged."""
+        if not getattr(self.llm, "enabled", False):
+            return deterministic
+        import re as _re
+        marker = f"[Source: {section['id']} — {section['title']}]"
+        try:
+            raw = self.llm.complete(
+                "Rephrase the plan text for a member, in at most two "
+                "short sentences. Use ONLY the facts given: keep every "
+                "dollar amount and percentage exactly as written, add "
+                "no facts, and end with the citation line verbatim.",
+                f"Plan text: {section['text']}\nCitation: {marker}")
+        except LLMError:
+            return deterministic
+        cand = (raw or "").strip()
+        amounts = _re.findall(r"\$\d[\d,]*", section["text"])
+        if (not cand or marker not in cand
+                or any(a not in cand for a in amounts)
+                or len(cand) > 3 * len(deterministic)):
+            return deterministic
+        s.answer_path = "llm-assisted"
+        return cand
 
     # -- simple intents ---------------------------------------------------
     def _do_greeting(self, s, text, ent):
         return self._out(s, "greeting",
-                         "Hello! I can help with benefits and copays, claim "
-                         "status, finding an in-network provider, or booking "
-                         "an appointment. What would you like to do?")
+                         "Hello! I can help with benefits and copays, "
+                         "whether a procedure is covered, claim status "
+                         "(after a quick ID check), finding an in-network "
+                         "provider, booking, rescheduling or cancelling "
+                         "an appointment, or a prescription refill. What "
+                         "would you like to do?")
 
     def _do_goodbye(self, s, text, ent):
         return self._out(s, "goodbye",
@@ -96,19 +172,30 @@ class Chatbot:
 
     def _do_escalate(self, s, text, ent):
         topics = [t for _u, t in s.turns[-3:]]
+        s.pending = {"flow": "callback", "step": "phone"}
         return self._out(
             s, "escalate",
             "Of course — connecting you to a member-services "
             "representative. I've attached a summary of what we discussed "
             f"({', '.join(topics) or 'general questions'}) so you won't "
-            "have to repeat yourself. Typical wait is under 5 minutes.",
+            "have to repeat yourself. Typical wait is under 5 minutes. "
+            "If you'd rather we call you back, just give me a phone "
+            "number and I'll set up a callback instead.",
             escalated=True)
+
+    def _do_callback(self, s, text, ent):
+        s.pending = {"flow": "callback", "step": "phone"}
+        return self._out(s, "callback",
+                         "Of course — what's the best 10-digit phone "
+                         "number to call you back on?")
 
     def _do_unknown(self, s, text, ent):
         return self._out(s, "unknown",
                          "I want to make sure I help with the right thing. "
-                         "I can answer benefits questions, check a claim, "
-                         "find a provider, or book an appointment — which "
+                         "I can answer benefits questions, check whether "
+                         "a procedure is covered, check a claim, find a "
+                         "provider, book, reschedule or cancel an "
+                         "appointment, or request a refill — which "
                          "sounds closest?")
 
     # -- benefits ---------------------------------------------------------
@@ -117,19 +204,96 @@ class Chatbot:
         if section is None:
             return self._out(s, "benefits", ABSTAIN, abstained=True)
         s.last_section = section["id"]
+        deterministic = (f"{section['text']} "
+                         f"[Source: {section['id']} — {section['title']}]")
         return self._out(s, "benefits",
-                         f"{section['text']} "
-                         f"[Source: {section['id']} — {section['title']}]",
+                         self._maybe_rephrase(s, section, deterministic),
                          citations=[section["id"]])
 
-    # -- claims -----------------------------------------------------------
+    # -- claims (behind identity verification) ---------------------------
     def _do_claim_status(self, s, text, ent):
         claim_id = ent.get("claim_id") or s.last_claim
+        if not s.verified:
+            return self._start_verification(s, claim_id)
+        return self._claim_details(s, claim_id)
+
+    def _start_verification(self, s, claim_id=None):
+        """Claim data is never shown to an unverified session. The
+        target claim (if any) is remembered, never revealed, until the
+        member passes the member-ID + DOB check."""
+        if claim_id:
+            s.last_claim = claim_id
+        if s.verify_locked:
+            return self._out(
+                s, "verify_identity",
+                "Claim access for this session is locked after too many "
+                "failed verification attempts. A representative can "
+                "verify you another way — just say 'talk to a human' "
+                "and I'll connect you.",
+                verification_locked=True)
+        s.pending = {"flow": "verify", "step": "member_id"}
+        return self._out(
+            s, "verify_identity",
+            "Before I share claim details, I need to verify it's you. "
+            "What's your member ID? (It's on your plan card.)")
+
+    def _continue_verify(self, s, text, ent):
+        if s.pending.get("step") == "member_id":
+            member_id = ent.get("member_id") or text.strip().upper()
+            s.pending = {"flow": "verify", "step": "dob",
+                         "member_id": member_id}
+            return self._out(s, "verify_identity",
+                             "Thanks. And your date of birth? "
+                             "(YYYY-MM-DD)")
+        m = re.search(r"\b(19|20)\d{2}-\d{2}-\d{2}\b", text)
+        dob = m.group(0) if m else text.strip()
+        member_id = s.pending.get("member_id", "")
+        if self.tools.verify_member(member_id, dob):
+            s.verified = True
+            s.pending = {}
+            if s.last_claim:
+                out = self._claim_details(s, s.last_claim)
+                out["reply"] = "You're verified — thanks. " + out["reply"]
+                return out
+            return self._out(s, "verify_identity",
+                             "You're verified — thanks. How can I help?")
+        s.verify_attempts += 1
+        if s.verify_attempts >= 3:
+            s.verify_locked = True
+            s.pending = {}
+            return self._out(
+                s, "verify_identity",
+                "That doesn't match either — that's 3 failed attempts, "
+                "so I've locked claim access for this session to "
+                "protect your information. A representative can verify "
+                "you another way: just say 'talk to a human'.",
+                verification_locked=True)
+        s.pending = {"flow": "verify", "step": "member_id"}
+        return self._out(
+            s, "verify_identity",
+            f"That doesn't match our records (attempt "
+            f"{s.verify_attempts} of 3). Let's try again — what's "
+            "your member ID?",
+            verification_failed=True)
+
+    def _claim_details(self, s, claim_id):
+        """Only ever called for a verified session."""
         if claim_id is None:
-            ids = ", ".join(c["id"] for c in self.tools.list_claims())
-            return self._out(s, "claim_status",
-                             f"I can check that — which claim? I see these "
-                             f"on your account: {ids}.")
+            claims = self.tools.list_claims()
+            if len(claims) > 1:
+                # Disambiguate WITHOUT amounts or status: dates and
+                # service types only, until the member picks one.
+                s.pending = {"flow": "pick_claim"}
+                lines = [f"{i}. {c['submitted']} — {c['service']} "
+                         f"({c['id']})"
+                         for i, c in enumerate(claims, 1)]
+                return self._out(
+                    s, "claim_status",
+                    "You have a few claims on file — which one do you "
+                    "mean?\n" + "\n".join(lines)
+                    + "\nReply with the number or the claim ID.",
+                    disambiguation=True)
+            claim_id = claims[0]["id"]
         claim = self.tools.claim_status(claim_id)
         if claim is None:
             return self._out(s, "claim_status",
@@ -145,6 +309,85 @@ class Chatbot:
                f"plan paid ${claim['amount_paid']:.2f}; "
                f"you owe ${claim['member_owes']:.2f}. {claim['note']}")
         return self._out(s, "claim_status", msg, claim=claim_id)
+
+    def _continue_pick_claim(self, s, text, ent):
+        claims = self.tools.list_claims()
+        claim_id = ent.get("claim_id")
+        if claim_id is None and text.strip().isdigit():
+            idx = int(text.strip()) - 1
+            if 0 <= idx < len(claims):
+                claim_id = claims[idx]["id"]
+        if claim_id is None:
+            for c in claims:  # selection by submitted date
+                if c["submitted"] in text:
+                    claim_id = c["id"]
+                    break
+        if claim_id is None:
+            return self._out(s, "claim_status",
+                             "I didn't catch which one — reply with "
+                             "the number (1-"
+                             f"{len(claims)}), the date, or the claim "
+                             "ID.")
+        s.pending = {}
+        return self._claim_details(s, claim_id)
+
+    # -- coverage check -----------------------------------------------------
+    def _do_coverage_check(self, s, text, ent):
+        proc = self.tools.coverage_for(text)
+        if proc is None:
+            return self._out(
+                s, "coverage_check",
+                "I don't have that in the coverage information I can "
+                "check, and I don't want to guess about your coverage. "
+                "A member-services representative can confirm it — "
+                "would you like me to escalate?",
+                abstained=True)
+        if proc["covered"]:
+            auth = ("It requires prior authorization, so your provider "
+                    "needs approval before the service."
+                    if proc["prior_auth"] else
+                    "No prior authorization is needed.")
+            msg = f"Yes — {proc['name']} is covered under your plan. {auth}"
+            if proc.get("note"):
+                msg += f" Note: {proc['note']}"
+        else:
+            msg = (f"No — {proc['name']} is not covered under your plan. "
+                   f"{proc.get('note', '')}").strip()
+        return self._out(s, "coverage_check", msg,
+                         covered=proc["covered"],
+                         prior_auth=proc["prior_auth"],
+                         procedure=proc["name"])
+
+    # -- pharmacy / refill --------------------------------------------------
+    def _do_refill(self, s, text, ent):
+        med = self.tools.find_medication(text)
+        if med is None:
+            names = ", ".join(m["name"] for m in self.tools.medications)
+            s.pending = {"flow": "refill"}
+            return self._out(s, "refill",
+                             "I can set up that refill. Which medication "
+                             f"do you need? I see these on your file: "
+                             f"{names}.")
+        return self._finish_refill(s, med)
+
+    def _finish_refill(self, s, med):
+        rec = self.tools.request_refill(med)
+        s.pending = {}
+        return self._out(
+            s, "refill",
+            f"Refill requested: {rec['medication']} ({rec['dose']}) at "
+            f"{rec['pharmacy']}. Refill ID {rec['id']} — it'll be ready "
+            f"for pickup {rec['ready']}.",
+            refill_id=rec["id"])
+
+    def _continue_refill(self, s, text, ent):
+        med = self.tools.find_medication(text)
+        if med is None:
+            names = ", ".join(m["name"] for m in self.tools.medications)
+            return self._out(s, "refill",
+                             "I don't see that medication on your file. "
+                             f"The ones I can refill are: {names}.")
+        return self._finish_refill(s, med)
 
     # -- providers --------------------------------------------------------
     def _do_find_provider(self, s, text, ent):
@@ -202,14 +445,114 @@ class Chatbot:
 
     def _finish_booking(self, s, appt):
         s.pending = {}
+        s.last_appointment = appt["confirmation"]
         return self._out(s, "book_appointment",
                          f"Booked: {appt['provider']} ({appt['specialty']}, "
                          f"{appt['city']}) on {appt['when']}. Confirmation "
                          f"{appt['confirmation']}. You'll get a reminder the "
                          "day before.", appointment=appt)
 
+    # -- reschedule / cancel ------------------------------------------------
+    def _resolve_appointment(self, s, ent):
+        conf = ent.get("appointment_id") or s.last_appointment
+        return (self.tools.get_appointment(conf) if conf else None), conf
+
+    def _do_reschedule_appointment(self, s, text, ent):
+        appt, conf = self._resolve_appointment(s, ent)
+        if appt is None:
+            return self._out(
+                s, "reschedule_appointment",
+                "I don't have a booked appointment in this session to "
+                "reschedule. If you booked earlier, give me the "
+                "confirmation code (like APT-1001), or say 'book an "
+                "appointment' to make a new one.")
+        when = ent.get("date") or ent.get("date_text")
+        if when is None:
+            s.pending = {"flow": "reschedule", "confirmation": conf}
+            return self._out(
+                s, "reschedule_appointment",
+                f"Your appointment with {appt['provider']} is on "
+                f"{appt['when']}. What new day works for you?")
+        return self._finish_reschedule(s, conf, when)
+
+    def _finish_reschedule(self, s, conf, when):
+        appt = self.tools.reschedule(conf, when)
+        s.pending = {}
+        return self._out(
+            s, "reschedule_appointment",
+            f"Rescheduled: {appt['provider']} ({appt['specialty']}, "
+            f"{appt['city']}) is now on {appt['when']}. Confirmation "
+            f"{appt['confirmation']} (unchanged).",
+            appointment=appt, rescheduled=True)
+
+    def _do_cancel_appointment(self, s, text, ent):
+        appt, conf = self._resolve_appointment(s, ent)
+        if appt is None:
+            return self._out(
+                s, "cancel_appointment",
+                "I don't have a booked appointment in this session to "
+                "cancel. If you have a confirmation code (like "
+                "APT-1001), I can cancel with that.")
+        gone = self.tools.cancel_appointment(conf)
+        if s.last_appointment == conf:
+            s.last_appointment = None
+        return self._out(
+            s, "cancel_appointment",
+            f"Cancelled: {gone['provider']} ({gone['specialty']}, "
+            f"{gone['city']}) on {gone['when']}. Confirmation "
+            f"{gone['confirmation']} is now cancelled.",
+            cancelled=True)
+
+    # -- callback (offered at escalation) ------------------------------------
+    def _continue_callback(self, s, text, ent):
+        if s.pending.get("step") == "phone":
+            m = re.search(r"(\d{3}[- ]?\d{3}[- ]?\d{4})", text)
+            if not m:
+                return self._out(
+                    s, "escalate",
+                    "I can set that up — what's the best 10-digit phone "
+                    "number to call you back on?")
+            s.callback = {"phone": m.group(1)}
+            s.pending = {"flow": "callback", "step": "time"}
+            return self._out(
+                s, "escalate",
+                f"Got it — {m.group(1)}. When's a good time to call: "
+                "morning, afternoon, or a specific time?")
+        s.callback = {**(s.callback or {}), "time": text.strip()}
+        s.pending = {}
+        topics = [t for _u, t in s.turns[-3:]]
+        return self._out(
+            s, "escalate",
+            f"Callback set: we'll call {s.callback['phone']} "
+            f"({s.callback['time']}). The representative will have your "
+            f"summary — topics discussed: "
+            f"{', '.join(topics) or 'general questions'} — so you "
+            "won't have to repeat yourself.",
+            escalated=True, callback_scheduled=True,
+            callback=s.callback)
+
+    # -- pending-flow dispatcher ---------------------------------------------
     def _continue_pending(self, s: Session, text: str):
-        if s.pending.get("flow") != "book":
+        flow = s.pending.get("flow")
+        if flow == "verify":
+            _i, _sc, ent = intents.classify(text)
+            return self._continue_verify(s, text, ent)
+        if flow == "pick_claim":
+            _i, _sc, ent = intents.classify(text)
+            return self._continue_pick_claim(s, text, ent)
+        if flow == "refill":
+            _i, _sc, ent = intents.classify(text)
+            return self._continue_refill(s, text, ent)
+        if flow == "callback":
+            _i, _sc, ent = intents.classify(text)
+            return self._continue_callback(s, text, ent)
+        if flow == "reschedule":
+            _i, _sc, ent = intents.classify(text)
+            when = ent.get("date") or ent.get("date_text") \
+                or text.strip()
+            return self._finish_reschedule(
+                s, s.pending["confirmation"], when)
+        if flow != "book":
             return None
         _intent, _score, ent = intents.classify(text)
         if s.pending.get("missing") == "provider":

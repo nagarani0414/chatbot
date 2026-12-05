@@ -6,8 +6,11 @@ it remembers what you're talking about, asks for missing details before
 acting, uses tools over plan data, refuses what it shouldn't answer, and
 hands off to a human with context.
 
-**Python 3 standard library only** — no dependencies, no API keys, no
-network. All data is synthetic.
+**Python 3 standard library only** — no dependencies, no network
+required. An optional LLM layer exists but is **off by default** (no
+API key → the bot is purely deterministic). All data is synthetic.
+Demo member for the verification flow: member ID `M-1001`, date of
+birth `1985-04-12`.
 
 ## What it demonstrates (the interview version)
 
@@ -32,19 +35,79 @@ network. All data is synthetic.
   (with a 911 directive when symptoms sound emergent), and crisis
   language gets the 988 line immediately — checked before any intent
   logic runs.
-- **Escalation with a summary.** "Talk to a human" hands off with the
-  recent topics attached, so the member doesn't repeat themselves.
-- **Evaluation as a gate.** 15 scripted golden dialogues (25 turns)
+- **Escalation with a summary — and a callback option.** "Talk to a
+  human" hands off with the recent topics attached, so the member
+  doesn't repeat themselves; or the member can leave a phone number
+  and preferred time and get a callback with the same summary.
+- **Identity verification before claim data.** Claim details sit
+  behind a member-ID + date-of-birth check. Unverified sessions see
+  nothing — not even which claims exist; 3 failed attempts lock the
+  session and route to a human.
+- **Claim disambiguation.** "My claim" with several on file lists
+  them by date and service type only (no amounts, no status) and asks
+  which one; selection by number, date, or claim ID resolves it.
+- **Coverage checks with prior-auth flags.** "Is an MRI covered?"
+  answers covered / not covered plus whether prior authorization is
+  required, from a procedure dataset — and abstains on procedures it
+  doesn't know instead of guessing.
+- **Full appointment lifecycle.** Book, then reschedule or cancel by
+  follow-up ("reschedule my appointment") or by confirmation code,
+  with summaries at each step. Plus prescription refills against the
+  member's medication list, confirmed with a refill ID.
+- **An LLM layer that can't go rogue (optional, off by default).**
+  See the architecture section: the LLM may only classify when the
+  rules abstain (and only into a known intent) and rephrase grounded
+  answers (and only if every fact survives). Guardrails run before
+  it is ever called.
+- **Evaluation as a gate.** 22 scripted golden dialogues (57 turns)
   score intent accuracy, reply content, and behavior flags
-  (abstained / escalated) per turn. CI fails below 100%.
+  (abstained / escalated / verification_locked / rescheduled /
+  callback_scheduled …) per turn. CI fails below 100%.
 
 ## Results (verified 2026-12-05)
 
 ```
-dialogues: 15/15 complete
-turns:     25/25 correct (100%)
-tests:     22 passing (engine 9, tools + guardrails 8, API 5)
+dialogues: 22/22 complete
+turns:     57/57 correct (100%)
+tests:     58 passing (engine 9, tools + guardrails 8, API 5,
+           LLM layer 13, scenarios 23)
 ```
+
+## Architecture — deterministic core, optional LLM at the edges
+
+```
+member message
+   │
+   ▼
+guardrails ──────────── crisis / emergency / medical-advice answered
+   │                     here; the LLM never sees these messages
+   ▼
+pending flow? ───────── slot filling owns the turn (verification,
+   │                     booking, claim pick, refill, callback…)
+   ▼
+rule classifier ─────── confident? ──► route to handler
+   │ abstains
+   ▼
+LLM intent proposal ─── accepted ONLY if it names a known intent;
+   │                     unknown/garbage/error → deterministic
+   │                     "unknown" handler
+   ▼
+handlers + tools ────── benefits KB, claims, providers, coverage,
+   │                     scheduling, pharmacy — data comes ONLY
+   │                     from tools, never from the LLM
+   ▼
+benefits answer? ────── facts + citation computed first; the LLM may
+                         rephrase, and the result is used ONLY if
+                         every dollar figure and the citation survive
+                         verbatim — else the deterministic text ships
+```
+
+Every reply carries `path`: `"rules"` or `"llm-assisted"`, so
+telemetry can show exactly how often the LLM contributed and the
+eval can prove the deterministic path is unchanged when it is off.
+**With no environment variables set, behavior is byte-for-byte the
+rules-only bot** — the 58 tests and 57/57 eval pass with the LLM
+disabled, and the LLM tests run against a stub, never the network.
 
 ## Run it
 
@@ -56,6 +119,17 @@ python3 evals/run_eval.py      # golden dialogues (exits non-zero < 100%)
 python3 tests/test_engine.py
 python3 tests/test_tools.py
 python3 tests/test_api.py
+python3 tests/test_llm.py
+python3 tests/test_scenarios.py
+```
+
+To enable the LLM layer (any OpenAI-compatible endpoint):
+
+```bash
+export CHATBOT_LLM_API_KEY=...            # required — no key, no LLM
+export CHATBOT_LLM_BASE_URL=https://api.openai.com/v1   # default
+export CHATBOT_LLM_MODEL=gpt-4o-mini                    # default
+export CHATBOT_LLM_TIMEOUT=5                            # seconds
 ```
 
 HTTP API: `GET /health`, `POST /chat {"session": "s1", "message": "..."}`,
@@ -66,16 +140,21 @@ returns 400; unknown paths 404.
 
 ```
 data/benefits.json    8 plan sections with member-wording aliases
-data/claims.json      4 synthetic claims for one demo member
+data/claims.json      4 synthetic claims + member record (ID + DOB)
 data/providers.json   6-provider directory (specialty, city, availability)
+data/coverage.json    6 procedures: covered flag + prior-auth flag
+data/pharmacy.json    3 medications on file (name, dose, pharmacy)
 src/intents.py        deterministic intent + entity extraction (model-swappable)
-src/engine.py         session state, routing, follow-ups, slot filling, escalation
-src/tools.py          benefits KB (grounded lookup), claims, providers, booking
+src/engine.py         session state, routing, verification gate,
+                      follow-ups, slot filling, escalation + callback
+src/llm.py            optional LLM layer: null / HTTP / stub clients
+src/tools.py          benefits KB, claims, providers, coverage,
+                      appointments (book/reschedule/cancel), refills
 src/guardrails.py     medical-advice deflection, emergency + crisis handling
 src/main.py           CLI (interactive + --demo)
 src/api.py            stdlib HTTP API
-evals/                15 golden dialogues + runner (CI gate)
-tests/                22 tests
+evals/                22 golden dialogues + runner (CI gate)
+tests/                58 tests in 5 files
 ```
 
 ## Design trade-offs
@@ -85,6 +164,18 @@ tests/                22 tests
   a learned model or an LLM router drops in behind `intents.classify`
   without touching dialogue policy — which is where the product behavior
   (and the testability) lives.
+- **The LLM is a fallback, not the brain.** It is consulted at exactly
+  two points — intent proposal when the rules abstain, and rephrasing
+  of already-grounded benefits answers — and both acceptance checks
+  are deterministic (known-intent whitelist; fact-preservation check).
+  If it is off, slow, down, or wrong, the member gets the rules-based
+  reply and never knows. Claim and provider data never pass through
+  it at all.
+- **Verification is a gate, not a prompt.** The claim handler cannot
+  be reached with data until the session is verified; the
+  disambiguation list deliberately withholds amounts and statuses.
+  The lockout is per-session state, pinned by tests including the
+  "correct credentials after lockout still don't unlock" case.
 - **Context is explicit, not emergent.** Follow-up resolution is rules
   over named session fields, each pinned by a test. An LLM would handle
   more phrasings; it would also be harder to prove correct. The eval set
@@ -97,12 +188,16 @@ tests/                22 tests
 
 ## What I'd do in production
 
-Swap the phrase matcher for a fine-tuned intent model (same interface),
-put benefits retrieval on embeddings + an LLM answer layer behind the
-same abstention gate, connect the tools to the real claims, directory
-and scheduling APIs with member authentication, persist sessions, and
-add confidence-tiered escalation: low-confidence turns and all denials
-discussions route to humans with the transcript summary attached.
+Swap the phrase matcher for a fine-tuned intent model (same
+interface), put benefits retrieval on embeddings behind the same
+abstention gate, connect the tools to the real claims, directory,
+scheduling and pharmacy APIs, replace the demo ID+DOB check with real
+member authentication (and never log the credentials), persist
+sessions and appointments, and add confidence-tiered escalation:
+low-confidence turns and all denial discussions route to humans with
+the transcript summary attached. The LLM layer's shape wouldn't
+change — proposal + rephrase behind deterministic acceptance checks —
+only the endpoint and the eval set watching it would grow.
 
 ## Interview talking points
 
@@ -116,6 +211,15 @@ discussions route to humans with the transcript summary attached.
    (abstention, escalation), not just text similarity.
 4. "What breaks first at scale?" — the phrase matcher. It's the designed
    swap point; the dialogue policy and eval survive the swap.
+5. "Where does the LLM sit, and what stops it hallucinating?" — at two
+   gated edges only. Its intent proposals are whitelist-checked; its
+   rephrases are fact-checked against the grounded text before use;
+   guardrails run before it; and it never touches claim or provider
+   data. Off / error / timeout all degrade to the deterministic reply.
+6. "How do you protect member data in chat?" — nothing claim-shaped
+   leaves the bot until the session passes identity verification, the
+   pick-a-claim list withholds amounts, and failed attempts lock the
+   session rather than letting someone keep guessing.
 
 ---
 *All data is synthetic and fictional. No real payer, member or employer data.*

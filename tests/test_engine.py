@@ -32,13 +32,22 @@ class TestEngine(unittest.TestCase):
         out = self.bot.reply("t3", "Does the plan cover acupuncture?")
         self.assertTrue(out.get("abstained"))
 
+    def _verify(self, sid):
+        # Claim access is gated: member ID + DOB before any claim data.
+        self.bot.reply(sid, "Check my claim")
+        self.bot.reply(sid, "M-1001")
+        out = self.bot.reply(sid, "1985-04-12")
+        self.assertIn("verified", out["reply"])
+
     def test_claim_followup(self):
+        self._verify("t4")
         self.bot.reply("t4", "Status of claim C-1002?")
         out = self.bot.reply("t4", "When was it submitted?")
         self.assertEqual(out["intent"], "claim_status")
         self.assertIn("2026-11-25", out["reply"])
 
     def test_unknown_claim_id(self):
+        self._verify("t5")
         out = self.bot.reply("t5", "Status of claim C-9999?")
         self.assertIn("don't see a claim C-9999", out["reply"])
 

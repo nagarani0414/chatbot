@@ -13,8 +13,25 @@ INTENTS: dict[str, list[str]] = {
     "greeting": ["hello", "hi", "hey", "good morning", "good afternoon"],
     "goodbye": ["bye", "goodbye", "that's all", "that is all", "thanks bye"],
     "thanks": ["thank you", "thanks", "great thanks"],
+    # Specific flows sit above the generic ones they share words with:
+    # reschedule/cancel before book ("appointment"), coverage before
+    # benefits ("covered"), refill before benefits ("prescription").
+    "reschedule_appointment": ["reschedule", "reschedule my appointment",
+                               "move my appointment",
+                               "change my appointment", "different day",
+                               "different time", "push my appointment"],
+    "cancel_appointment": ["cancel my appointment",
+                           "cancel the appointment", "cancel appointment",
+                           "cancel my booking"],
     "claim_status": ["claim", "claims", "claim status", "my claim",
                      "status of c-", "submitted"],
+    "coverage_check": ["does my plan cover", "does the plan cover",
+                       "is it covered", "covered under my plan",
+                       "coverage check", "is an", "is a", "covered?"],
+    "refill": ["refill", "need a refill", "renew my prescription",
+               "prescription refill", "running low on"],
+    "callback": ["call me back", "callback", "call back",
+                 "give me a call"],
     "find_provider": ["find a", "find me", "looking for a", "doctor in",
                       "cardiologist", "dermatologist", "pediatrician",
                       "provider", "specialist in", "near"],
@@ -51,6 +68,12 @@ def extract_entities(text: str) -> dict:
     m = re.search(r"\bc-\d{4}\b", t)
     if m:
         ent["claim_id"] = m.group(0).upper()
+    m = re.search(r"\bm-\d{4}\b", t)
+    if m:
+        ent["member_id"] = m.group(0).upper()
+    m = re.search(r"\bapt-\d{4}\b", t)
+    if m:
+        ent["appointment_id"] = m.group(0).upper()
     for city in CITIES:
         if city in t:
             ent["city"] = city.title()
@@ -86,6 +109,15 @@ def classify(text: str) -> tuple[str, float, dict]:
             score += 0.5
         if intent == "book_appointment" and ("date" in ent or "date_text" in ent):
             score += 0.5
+        if intent in ("reschedule_appointment", "cancel_appointment") \
+                and "appointment_id" in ent:
+            score += 1.0
+        if intent in ("reschedule_appointment", "cancel_appointment") \
+                and ("reschedule" in t or "cancel" in t):
+            score += 0.75  # the verb is decisive vs generic "appointment"
+        if intent == "coverage_check" and ("cover" in t) \
+                and ("?" in t or t.startswith(("is", "does", "do "))):
+            score += 1.5  # a coverage *question* beats benefits lookup
         if score > best_score:
             best, best_score = intent, score
     return best, best_score, ent

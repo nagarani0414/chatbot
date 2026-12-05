@@ -85,7 +85,19 @@ class PlanTools:
         self.member = claims_doc["member"]
         self.claims = {c["id"]: c for c in claims_doc["claims"]}
         self.providers = _load("providers.json")["providers"]
+        self.procedures = _load("coverage.json")["procedures"]
+        self.medications = _load("pharmacy.json")["medications"]
+        self.appointments: dict[str, dict] = {}
         self._appt_seq = 0
+        self._refill_seq = 0
+
+    # -- identity ---------------------------------------------------------
+    def verify_member(self, member_id: str, dob: str) -> bool:
+        """Exact match on member ID (case-insensitive) + DOB
+        (YYYY-MM-DD) against the synthetic member record."""
+        return ((member_id or "").strip().upper()
+                == self.member["id"].upper()
+                and (dob or "").strip() == self.member["dob"])
 
     # -- claims ---------------------------------------------------------
     def claim_status(self, claim_id: str):
@@ -93,6 +105,36 @@ class PlanTools:
 
     def list_claims(self):
         return list(self.claims.values())
+
+    # -- coverage ---------------------------------------------------------
+    def coverage_for(self, text: str):
+        """Match a procedure by name or alias; None = unknown, and the
+        engine abstains rather than guessing coverage."""
+        t = text.lower()
+        for p in self.procedures:
+            names = [p["name"].lower()] + [a.lower()
+                                            for a in p.get("aliases", [])]
+            if any(n in t for n in names):
+                return p
+        return None
+
+    # -- pharmacy ---------------------------------------------------------
+    def find_medication(self, text: str):
+        t = text.lower()
+        for m in self.medications:
+            names = [m["name"].lower()] + [a.lower()
+                                            for a in m.get("aliases", [])]
+            if any(n in t for n in names):
+                return m
+        return None
+
+    def request_refill(self, medication: dict) -> dict:
+        self._refill_seq += 1
+        return {"id": f"RXF-{5000 + self._refill_seq}",
+                "medication": medication["name"],
+                "dose": medication["dose"],
+                "pharmacy": medication["pharmacy"],
+                "ready": "tomorrow after 10am"}
 
     # -- providers ------------------------------------------------------
     def find_providers(self, specialty: str | None = None,
@@ -111,8 +153,23 @@ class PlanTools:
     # -- appointments ---------------------------------------------------
     def book(self, provider: dict, when: str) -> dict:
         self._appt_seq += 1
-        return {"confirmation": f"APT-{1000 + self._appt_seq}",
+        appt = {"confirmation": f"APT-{1000 + self._appt_seq}",
+                "provider_id": provider["id"],
                 "provider": provider["name"],
                 "specialty": provider["specialty"],
                 "city": provider["city"],
                 "when": when}
+        self.appointments[appt["confirmation"]] = appt
+        return appt
+
+    def get_appointment(self, confirmation: str):
+        return self.appointments.get(confirmation)
+
+    def reschedule(self, confirmation: str, when: str):
+        appt = self.appointments.get(confirmation)
+        if appt is not None:
+            appt["when"] = when
+        return appt
+
+    def cancel_appointment(self, confirmation: str):
+        return self.appointments.pop(confirmation, None)
