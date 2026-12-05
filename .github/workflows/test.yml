@@ -1,0 +1,21 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: |
+          python tests/test_engine.py
+          python tests/test_tools.py
+          python tests/test_api.py
+      - name: Golden-dialogue eval (gate: 100%)
+        run: python evals/run_eval.py
