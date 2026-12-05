@@ -1,0 +1,44 @@
+name: Run demo (manual)
+
+# Manually triggered from the Actions tab ("Run workflow").
+# Interactive chat is NOT offered: it needs a human typing at a
+# terminal, and a CI runner has none. Every mode below runs unattended.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: What to run
+        required: true
+        default: demo
+        type: choice
+        options:
+          - demo    # scripted 12-turn conversation (no typing needed)
+          - eval    # golden dialogues only (the 100% gate)
+          - tests   # all three test files only
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Standard library only — nothing to install.
+
+      - name: Run scripted demo conversation
+        if: inputs.mode == 'demo'
+        run: python src/main.py --demo
+
+      - name: Run golden-dialogue eval
+        if: inputs.mode == 'eval'
+        run: python evals/run_eval.py
+
+      - name: Run tests
+        if: inputs.mode == 'tests'
+        run: |
+          python tests/test_engine.py
+          python tests/test_tools.py
+          python tests/test_api.py
