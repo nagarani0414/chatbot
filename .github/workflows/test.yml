@@ -17,5 +17,7 @@ jobs:
           python tests/test_engine.py
           python tests/test_tools.py
           python tests/test_api.py
+          python tests/test_llm.py
+          python tests/test_scenarios.py
       - name: Golden-dialogue eval (100% gate)
         run: python evals/run_eval.py

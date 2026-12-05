@@ -12,9 +12,9 @@ on:
         default: demo
         type: choice
         options:
-          - demo    # scripted 12-turn conversation (no typing needed)
+          - demo    # scripted conversation (no typing needed)
           - eval    # golden dialogues only (the 100% gate)
-          - tests   # all three test files only
+          - tests   # all five test files only
 
 jobs:
   run:
@@ -42,3 +42,5 @@ jobs:
           python tests/test_engine.py
           python tests/test_tools.py
           python tests/test_api.py
+          python tests/test_llm.py
+          python tests/test_scenarios.py
